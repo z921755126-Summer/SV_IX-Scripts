@@ -1,0 +1,68 @@
+# ===== Python 运行时缓存与构建产物 =====
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+wheels/
+*.egg
+
+# Python 虚拟环境
+venv/
+.venv/
+env/
+ENV/
+
+# ===== 测试 / 类型检查 / 覆盖率缓存 =====
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.nox/
+.coverage
+.coverage.*
+htmlcov/
+.hypothesis/
+
+# ===== 日志与大体积临时文件 =====
+*.log
+logs/
+*.out
+*.tmp
+*.temp
+*.swp
+*.swo
+*.bak
+*~
+.cache/
+tmp/
+
+# ===== 环境变量与密钥（切勿提交）=====
+.env
+.env.*
+*.pem
+*.key
+credentials*.json
+
+# ===== IDE / 编辑器 =====
+.idea/
+.vscode/
+*.sublime-project
+*.sublime-workspace
+
+# ===== 操作系统 =====
+.DS_Store
+Thumbs.db
+desktop.ini
+$RECYCLE.BIN/
+ehthumbs.db
+
+# ===== AI 助手本地工作数据（不纳入版本库）=====
+.workbuddy/
+
+# ===== 非脚本文件不入库（2026-09-03 决定：仅版本化自制脚本）=====
+AGENTS.md
+SV2-Scripting-Manual/
+scripts/
