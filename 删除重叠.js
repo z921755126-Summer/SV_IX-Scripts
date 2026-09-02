@@ -2,7 +2,7 @@ function getClientInfo() {
   return {
     "name" : "Cubase 风格 - 一键缩短重叠音符尾部",
     "category" : "音符编辑",
-    "author" : "AI Assistant",
+    "author" : "QWQ_summer",
     "versionNumber" : 1,
     "minEditorVersion" : 65536
   };
