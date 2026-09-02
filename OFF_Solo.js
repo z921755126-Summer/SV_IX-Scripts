@@ -2,7 +2,7 @@ function getClientInfo() {
 return {
 "name" : "OFF Solo (关闭全部独奏)",
 "category" : "全局轨道控制",
-"author" : "AI Assistant",
+"author" : "QWQ_summer",
 "versionNumber" : 1,
 "minEditorVersion" : 65536
 };
