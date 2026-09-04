@@ -3,7 +3,7 @@ function getClientInfo() {
     "name" : "Tuplet Generator",
     "category" : "小工具",
     "author" : "QWQ_summer",
-    "versionNumber" : 4,
+    "versionNumber" : 5,
     "minEditorVersion" : 131330,
     "type" : "SidePanelSection"
   };
@@ -126,6 +126,50 @@ function showMessage(message) {
 }
 
 /**
+ * 获取候选轨道：优先钢琴卷帘当前打开的轨道（用户正在编辑的那条），
+ * 退回工程第 1 条轨道；工程无任何轨道返回 null。
+ */
+function getCandidateTrack() {
+  var project = SV.getProject();
+  try {
+    var cur = SV.getMainEditor().getCurrentTrack();
+    if (cur) return cur;
+  } catch (e) { /* 忽略，继续退回 */ }
+  try {
+    if (project.getNumTracks() > 0) return project.getTrack(0);
+  } catch (e2) { /* 忽略 */ }
+  return null;
+}
+
+/**
+ * 读取组块的内容右端（绝对 blicks）。空组等边界情形下 getEnd()
+ * 可能无有效返回值，读不到时退化为 fallbackL，避免计算产生 NaN。
+ */
+function readContentEndAbs(ref, fallbackL) {
+  try {
+    var e = ref.getEnd();
+    if (typeof e === "number" && isFinite(e) && e >= fallbackL - 2) return e;
+  } catch (err) { /* 忽略 */ }
+  return fallbackL;
+}
+
+/**
+ * 面板环境的【是/否/取消】三键询问。环境不支持异步选择框时自动按
+ * 【是】处理（保证新音符可见，而不是静默失败）。
+ * 用户取消时不回调；回调参数 true=是 / false=否。
+ */
+function askYesNoCancel(title, msg, callback) {
+  if (SV.showYesNoCancelBoxAsync) {
+    SV.showYesNoCancelBoxAsync(title, msg, function(answer) {
+      if (answer === "cancel") return;
+      callback(answer === "yes");
+    });
+  } else {
+    callback(true); // 无异步选择框的兜底：默认“是”
+  }
+}
+
+/**
  * 解析本次生成的目标音符组引用（只读，不创建）。
  * 关键点：每条 Track 的第一个 NoteGroupReference 永远是 main group，
  * 而 main group 禁止 addNote（会报 "notes cannot be added to a track's
@@ -152,36 +196,42 @@ function resolveTargetGroupRef(playheadBlicks) {
   var currentScope = editor.getCurrentGroup();
   if (currentScope && !currentScope.isMain() && !currentScope.isInstrumental()) return currentScope;
 
-  if (project.getNumTracks() === 0) return null;
-  var track = project.getTrack(0);
-
   // 3. 播放头左侧最近的非 main 组；4. 否则取第一个非 main 组
-  var numRefs = track.getNumGroupReferences();
-  var bestRef = null;
-  var bestOffset = -999999999;
-  var firstNonMain = null;
-  for (var j = 0; j < numRefs; j++) {
-    var ref = track.getGroupReference(j);
-    if (!ref || ref.isMain() || ref.isInstrumental()) continue; // 跳过 main / 音频组
-    if (!firstNonMain) firstNonMain = ref;
-    var off = ref.getTimeOffset();
-    if (off <= playheadBlicks && off > bestOffset) {
-      bestRef = ref;
-      bestOffset = off;
+  // 注：Track 的方法名是 getNumGroups()（返回数含 main group），
+  // 并不存在 getNumGroupReferences()（v4 曾误用导致 TypeError）。
+  var track = getCandidateTrack();
+  if (!track) return null;
+  try {
+    var numRefs = track.getNumGroups();
+    var bestRef = null;
+    var bestOffset = -999999999;
+    var firstNonMain = null;
+    for (var j = 0; j < numRefs; j++) {
+      var ref = track.getGroupReference(j);
+      if (!ref || ref.isMain() || ref.isInstrumental()) continue; // 跳过 main / 音频组
+      if (!firstNonMain) firstNonMain = ref;
+      var off = ref.getTimeOffset();
+      if (off <= playheadBlicks && off > bestOffset) {
+        bestRef = ref;
+        bestOffset = off;
+      }
     }
+    if (bestRef) return bestRef;
+    return firstNonMain; // 可能为 null（轨道上没有任何用户音符组）
+  } catch (e) {
+    return null;
   }
-  if (bestRef) return bestRef;
-  return firstNonMain; // 可能为 null（轨道上没有任何用户音符组）
 }
 
 /**
- * 在播放头位置自动创建一个音符组（NoteGroup + 挂在 Track0 上的引用）。
+ * 在播放头位置自动创建一个音符组（NoteGroup + 挂在当前轨道上的引用）。
  * 成功返回引用，失败返回 null（自动创建不可用时由调用方提示用户手动创建）。
  */
 function createGroupAtPlayhead(playheadBlicks) {
   try {
     var project = SV.getProject();
-    var track = project.getTrack(0);
+    var track = getCandidateTrack();
+    if (!track) return null;
     var newGroup = SV.create("NoteGroup");
     project.addNoteGroup(newGroup);
     var newRef = SV.create("NoteGroupReference");
@@ -388,47 +438,76 @@ function createTuplets(count, multiplier) {
   if (!group) return;
   editor.setCurrentGroup(targetRef);
 
-  var startBlicks = playheadBlicks - targetRef.getTimeOffset();
-  // 生成区域右端（组内坐标）：
-  var regionEndBlicks = startBlicks + numGroups * totalBlicks;
+  var timeOffset = targetRef.getTimeOffset();
+  // 生成区（绝对 blicks）：起点 = 播放头
+  var genStartAbs = playheadBlicks;
+  var genEndAbs = playheadBlicks + numGroups * totalBlicks;
+  // 生成区（组内坐标，起点可能为负 = 播放头在组块左缘之前）
+  var startBlicks = genStartAbs - timeOffset;
+  var regionEndBlicks = genEndAbs - timeOffset;
 
-  // 空组（还没有任何音符）：无内容可比对边界，直接把组块起点对齐播放头，
-  // 长度设为整个生成区域，随后正常写入。
+  // 组内还没有任何音符：空组没有内容可比对，采用“单边扩展”：
+  // 播放头在组块内/后方只扩右缘（左缘保持），在组块前方只扩左缘（右缘保持），
+  // 生成区完全落在组块内则不动组块。绝不整块搬动组块。
   if (group.getNumNotes() === 0) {
     project.newUndoRecord();
-    targetRef.setTimeRange(playheadBlicks, regionEndBlicks - startBlicks);
+    // 空组无内容：timeOffset 即组块左缘；原右缘尽力读取，读不到则退化为左缘。
+    var vacantL = timeOffset;
+    var vacantR = readContentEndAbs(targetRef, vacantL);
+    var newL = (genStartAbs >= vacantL - 2) ? vacantL : genStartAbs;
+    var newR = (vacantR > genEndAbs) ? vacantR : genEndAbs;
+    if (newL < vacantL - 2 || newR > vacantR + 2) {
+      targetRef.setTimeRange(newL, newR - newL);
+    }
     writeTupletsToGroup(group, startBlicks, count, pitches, numGroups, noteDuration, totalBlicks);
     return;
   }
 
-  // 组块当前右端（组内坐标）。音符落在该边界之外时不可见、不渲染。
-  var groupContentEnd = (targetRef.getOnset() - targetRef.getTimeOffset())
-                      + targetRef.getDuration();
+  // 非空组：内容左/右端（绝对 blicks）。音符落在该范围之外时不可见、不渲染。
+  var frameL = targetRef.getOnset();
+  var contentEndAbs = readContentEndAbs(targetRef, frameL);
 
-  // 需要延长组块才能容纳新音符
-  var needExtend = (regionEndBlicks > groupContentEnd + 2);
+  // 生成区起点超出组块左缘（播放头在组前方）：询问是否向左扩展边界
+  var needExtendLeft = (genStartAbs < frameL - 2);
+  // 生成区右端超出内容右端（播放头在组后方）：询问是否向右扩展边界
+  var needExtendRight = (genEndAbs > contentEndAbs + 2);
 
-  if (needExtend) {
-    var askTitle = "连音生成器";
-    var askMsg = "播放头位于音符组范围之外，新生成的音符会超出音符组边界而不可见、不渲染。\n\n"
-      + "【是】自动调整音符组边界，让新音符全部显示\n"
-      + "【否】保持音符组不变，照常生成（超出部分需你手动拉长音符组后才会显示）\n"
-      + "【取消】不生成";
-    if (SV.showYesNoCancelBoxAsync) {
-      SV.showYesNoCancelBoxAsync(askTitle, askMsg, function(answer) {
-        if (answer === "cancel") return; // 什么都不做，不产生撤销记录
+  if (needExtendLeft) {
+    askYesNoCancel(
+      "连音生成器",
+      "播放头位于音符组范围之外（前方），新生成的音符会超出音符组左边界而不可见、不渲染。\n\n"
+        + "【是】自动向左扩展音符组边界，让新音符全部显示\n"
+        + "【否】保持音符组不变，照常生成（超出部分需你手动调整音符组后才会显示）\n"
+        + "【取消】不生成",
+      function(adjust) {
         project.newUndoRecord();
-        if (answer === "yes") {
+        if (adjust) {
+          // 只把组块左缘移到播放头（setTimeRange 不影响 timeOffset，
+          // 已有音符位置不变）；右缘取内容右端与生成区右端的较远者。
+          var frameR = (contentEndAbs > genEndAbs) ? contentEndAbs : genEndAbs;
+          targetRef.setTimeRange(genStartAbs, frameR - genStartAbs);
+        }
+        writeTupletsToGroup(group, startBlicks, count, pitches, numGroups, noteDuration, totalBlicks);
+      }
+    );
+    return;
+  }
+
+  if (needExtendRight) {
+    askYesNoCancel(
+      "连音生成器",
+      "播放头位于音符组范围之外（后方），新生成的音符会超出音符组右边界而不可见、不渲染。\n\n"
+        + "【是】自动向右扩展音符组边界，让新音符全部显示\n"
+        + "【否】保持音符组不变，照常生成（超出部分需你手动拉长音符组后才会显示）\n"
+        + "【取消】不生成",
+      function(adjust) {
+        project.newUndoRecord();
+        if (adjust) {
           extendGroupToCover(targetRef, regionEndBlicks);
         }
         writeTupletsToGroup(group, startBlicks, count, pitches, numGroups, noteDuration, totalBlicks);
-      });
-    } else {
-      // 面板环境没有异步选择框的极端兜底：自动延长后直接生成
-      project.newUndoRecord();
-      extendGroupToCover(targetRef, regionEndBlicks);
-      writeTupletsToGroup(group, startBlicks, count, pitches, numGroups, noteDuration, totalBlicks);
-    }
+      }
+    );
     return;
   }
 
