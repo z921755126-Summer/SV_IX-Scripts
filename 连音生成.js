@@ -3,7 +3,7 @@ function getClientInfo() {
     "name" : "Tuplet Generator",
     "category" : "小工具",
     "author" : "QWQ_summer",
-    "versionNumber" : 5,
+    "versionNumber" : 6,
     "minEditorVersion" : 131330,
     "type" : "SidePanelSection"
   };
@@ -151,6 +151,35 @@ function readContentEndAbs(ref, fallbackL) {
     if (typeof e === "number" && isFinite(e) && e >= fallbackL - 2) return e;
   } catch (err) { /* 忽略 */ }
   return fallbackL;
+}
+
+/**
+ * 读取空白（无音符）音符组的组块边界（绝对 blicks）。
+ * 关键：getOnset()/getEnd() 是“首/末音符 + timeOffset”的内容派生值，空组
+ * 没有音符时 timeOffset 可能为 0 或未与组块实际位置同步，不可直接当左缘。
+ * 左缘优先取 getOnset()（SV 对空组返回组块起点本身），无效/为 0 时退回
+ * timeOffset；右缘取 getEnd()，读不到或小于左缘时退化为左缘（零宽）。
+ * 返回值：{ "L": 组块左缘, "R": 组块右缘 }（均 >= 0，R >= L）。
+ */
+function readEmptyFrameAbs(ref) {
+  var L = null;
+  try {
+    var o = ref.getOnset();
+    if (typeof o === "number" && isFinite(o) && o > 0) L = o;
+  } catch (e1) { /* 忽略 */ }
+  if (L === null) {
+    try {
+      var t = ref.getTimeOffset();
+      if (typeof t === "number" && isFinite(t) && t > 0) L = t;
+    } catch (e2) { /* 忽略 */ }
+  }
+  if (L === null || !isFinite(L) || L < 0) L = 0;
+  var R = L;
+  try {
+    var e = ref.getEnd();
+    if (typeof e === "number" && isFinite(e) && e > L) R = e;
+  } catch (e3) { /* 忽略 */ }
+  return { "L": L, "R": R };
 }
 
 /**
@@ -446,25 +475,62 @@ function createTuplets(count, multiplier) {
   var startBlicks = genStartAbs - timeOffset;
   var regionEndBlicks = genEndAbs - timeOffset;
 
-  // 组内还没有任何音符：空组没有内容可比对，采用“单边扩展”：
-  // 播放头在组块内/后方只扩右缘（左缘保持），在组块前方只扩左缘（右缘保持），
-  // 生成区完全落在组块内则不动组块。绝不整块搬动组块。
+  // 组内还没有任何音符：先判断新音符是否越出组块边界，越界时与非空组
+  // 一样弹三键询问（不再静默调整）。批准后只扩展被越界的边、未越界的边
+  // 保持原位，绝不整块搬动组块。
   if (group.getNumNotes() === 0) {
-    project.newUndoRecord();
-    // 空组无内容：timeOffset 即组块左缘；原右缘尽力读取，读不到则退化为左缘。
-    var vacantL = timeOffset;
-    var vacantR = readContentEndAbs(targetRef, vacantL);
-    var newL = (genStartAbs >= vacantL - 2) ? vacantL : genStartAbs;
-    var newR = (vacantR > genEndAbs) ? vacantR : genEndAbs;
-    if (newL < vacantL - 2 || newR > vacantR + 2) {
-      targetRef.setTimeRange(newL, newR - newL);
+    var fr = readEmptyFrameAbs(targetRef);
+    var vacantL = fr.L;
+    var vacantR = fr.R;
+    var needLeft = (genStartAbs < vacantL - 2);
+    var needRight = (genEndAbs > vacantR + 2);
+
+    if (needLeft || needRight) {
+      var emptyMsg;
+      if (needLeft && needRight) {
+        emptyMsg = "播放头位于空白音符组之外，新生成的音符会同时超出音符组的左右边界而不可见、不渲染。\n\n"
+          + "【是】自动扩展音符组边界，让新音符全部显示\n"
+          + "【否】保持音符组不变，照常生成（超出部分需你手动调整音符组后才会显示）\n"
+          + "【取消】不生成";
+      } else if (needLeft) {
+        emptyMsg = "播放头位于空白音符组前方，新生成的音符会超出音符组左边界而不可见、不渲染。\n\n"
+          + "【是】只向左扩展音符组左边界到播放头，让新音符全部显示\n"
+          + "【否】保持音符组不变，照常生成（超出部分需你手动调整音符组后才会显示）\n"
+          + "【取消】不生成";
+      } else {
+        emptyMsg = "新生成的音符终点超出空白音符组的右边界，超出部分不可见、不渲染。\n\n"
+          + "【是】只向右扩展音符组右边界，让新音符全部显示\n"
+          + "【否】保持音符组不变，照常生成（超出部分需你手动调整音符组后才会显示）\n"
+          + "【取消】不生成";
+      }
+      askYesNoCancel("连音生成器", emptyMsg, function(adjust) {
+        project.newUndoRecord();
+        if (adjust) {
+          var newL = needLeft ? genStartAbs : vacantL;
+          var newR = (needRight && genEndAbs > vacantR) ? genEndAbs : vacantR;
+          if (newR <= newL) newR = genEndAbs + 1; // 保险：杜绝零宽/负宽
+          targetRef.setTimeRange(newL, newR - newL);
+        }
+        writeTupletsToGroup(group, startBlicks, count, pitches, numGroups, noteDuration, totalBlicks);
+      });
+      return;
     }
+
+    // 新音符完全落在现有组块边界内：直接生成
+    project.newUndoRecord();
     writeTupletsToGroup(group, startBlicks, count, pitches, numGroups, noteDuration, totalBlicks);
     return;
   }
 
   // 非空组：内容左/右端（绝对 blicks）。音符落在该范围之外时不可见、不渲染。
+  // 左缘取 getOnset()（内容起点）与 timeOffset 中较右者：若组内残留着越界
+  // 音符会把 getOnset() 污染得偏小，此时用 timeOffset 兜底，避免漏判“播放头
+  // 在组前方”而静默生成。
   var frameL = targetRef.getOnset();
+  try {
+    var toL = targetRef.getTimeOffset();
+    if (typeof toL === "number" && isFinite(toL) && toL > frameL) frameL = toL;
+  } catch (te) { /* 忽略 */ }
   var contentEndAbs = readContentEndAbs(targetRef, frameL);
 
   // 生成区起点超出组块左缘（播放头在组前方）：询问是否向左扩展边界
