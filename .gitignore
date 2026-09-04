@@ -64,6 +64,8 @@ ehthumbs.db
 
 # ===== 非脚本文件不入库（2026-09-03 决定：仅版本化自制脚本）=====
 AGENTS.md
+# AI 开发避坑速查（2026-09-05 起，仅本地参考）
+.js_rules.md
 SV2-Scripting-Manual/
 scripts/
 # 第三方脚本（作者 akd，非自制），不入库
