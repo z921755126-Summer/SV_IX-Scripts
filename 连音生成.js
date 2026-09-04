@@ -3,7 +3,7 @@ function getClientInfo() {
     "name" : "Tuplet Generator",
     "category" : "小工具",
     "author" : "QWQ_summer",
-    "versionNumber" : 3,
+    "versionNumber" : 4,
     "minEditorVersion" : 131330,
     "type" : "SidePanelSection"
   };
@@ -115,68 +115,96 @@ function buildPitchList(scaleKey, direction, count) {
   return pitches;
 }
 
+// ===== 提示框 =====
+// 面板（SidePanelSection）环境没有同步版 SV.showMessageBox，只能用异步版
+function showMessage(message) {
+  if (SV.showMessageBoxAsync) {
+    SV.showMessageBoxAsync("连音生成器", message);
+  } else if (SV.showMessageBox) {
+    SV.showMessageBox("连音生成器", message);
+  }
+}
+
 /**
- * 绝对安全的音符组获取逻辑（不调用任何非法 Track API）
+ * 解析本次生成的目标音符组引用（只读，不创建）。
+ * 关键点：每条 Track 的第一个 NoteGroupReference 永远是 main group，
+ * 而 main group 禁止 addNote（会报 "notes cannot be added to a track's
+ * main group"），因此解析时必须用 isMain() 排除它。
+ * 优先级：主界面选中的组（非 main）→ 钢琴帘当前打开的组 → Track0 上
+ * 播放头左侧最近的非 main 组 → Track0 上第一个非 main 组。
+ * 返回 NoteGroupReference；若轨道上不存在任何用户音符组则返回 null。
  */
-function getActiveGroupReferenceAtPlayhead() {
+function resolveTargetGroupRef(playheadBlicks) {
   var project = SV.getProject();
   var editor = SV.getMainEditor();
   var selection = editor.getSelection();
 
-  var playheadSec = SV.getPlayback().getPlayhead();
-  var playheadBlicks = project.getTimeAxis().getBlickFromSeconds(playheadSec);
-
-  // 1. 如果用户在主界面手动选中了某个音符组块，直接使用选中的第一个组
+  // 1. 用户在主界面手动选中的音符组块（取第一个非 main 组）
   if (selection.hasSelectedGroups()) {
     var selectedGroups = selection.getSelectedGroups();
-    if (selectedGroups.length > 0) {
-      return selectedGroups[0];
+    for (var i = 0; i < selectedGroups.length; i++) {
+      var g = selectedGroups[i];
+      if (g && !g.isMain() && !g.isInstrumental()) return g;
     }
   }
 
-  // 2. 如果用户已经双击进入了钢琴卷帘窗的某个组内，直接使用当前组
+  // 2. 钢琴卷帘窗中当前打开的组
   var currentScope = editor.getCurrentGroup();
-  if (currentScope) {
-    return currentScope;
-  }
+  if (currentScope && !currentScope.isMain() && !currentScope.isInstrumental()) return currentScope;
 
-  // 3. 兜底方案：既然 API 不允许获取选中轨道，我们强制使用工程的第 1 条轨道 (Track 0)
-  if (project.getNumTracks() === 0) {
-    return null; // 工程里连轨道都没有则放弃
-  }
+  if (project.getNumTracks() === 0) return null;
   var track = project.getTrack(0);
 
-  // 4. 检查这条轨道上是否有音符组
+  // 3. 播放头左侧最近的非 main 组；4. 否则取第一个非 main 组
   var numRefs = track.getNumGroupReferences();
-  if (numRefs > 0) {
-    var bestRef = track.getGroupReference(0);
-    var bestOffset = -999999999;
-
-    // 寻找在播放头左侧且距离最近的音符组
-    for (var i = 0; i < numRefs; i++) {
-      var ref = track.getGroupReference(i);
-      if (!ref) continue;
-
-      var offset = ref.getTimeOffset();
-      if (offset <= playheadBlicks && offset > bestOffset) {
-        bestRef = ref;
-        bestOffset = offset;
-      }
+  var bestRef = null;
+  var bestOffset = -999999999;
+  var firstNonMain = null;
+  for (var j = 0; j < numRefs; j++) {
+    var ref = track.getGroupReference(j);
+    if (!ref || ref.isMain() || ref.isInstrumental()) continue; // 跳过 main / 音频组
+    if (!firstNonMain) firstNonMain = ref;
+    var off = ref.getTimeOffset();
+    if (off <= playheadBlicks && off > bestOffset) {
+      bestRef = ref;
+      bestOffset = off;
     }
-    return bestRef;
   }
+  if (bestRef) return bestRef;
+  return firstNonMain; // 可能为 null（轨道上没有任何用户音符组）
+}
 
-  // 5. 核心需求：如果整条轨道一个音符组都没有，在播放头位置新建一个！
-  var newGroup = SV.create("NoteGroup");
-  project.addNoteGroup(newGroup);
+/**
+ * 在播放头位置自动创建一个音符组（NoteGroup + 挂在 Track0 上的引用）。
+ * 成功返回引用，失败返回 null（自动创建不可用时由调用方提示用户手动创建）。
+ */
+function createGroupAtPlayhead(playheadBlicks) {
+  try {
+    var project = SV.getProject();
+    var track = project.getTrack(0);
+    var newGroup = SV.create("NoteGroup");
+    project.addNoteGroup(newGroup);
+    var newRef = SV.create("NoteGroupReference");
+    newRef.setTarget(newGroup);
+    newRef.setTimeOffset(playheadBlicks);
+    track.addGroupReference(newRef);
+    return newRef;
+  } catch (e) {
+    return null;
+  }
+}
 
-  var newRef = SV.create("NoteGroupReference");
-  newRef.setTarget(newGroup);
-  newRef.setTimeOffset(playheadBlicks);
-
-  track.addGroupReference(newRef);
-
-  return newRef;
+/**
+ * 把音符组右边界延长到能容纳“组内坐标 lastEndBlicks”处。
+ * 起点不变、只向右延长（等效于用户手动拖长组块右缘），
+ * 用于让超出旧边界的音符显示并开始渲染。
+ */
+function extendGroupToCover(ref, lastEndBlicks) {
+  var curDur = ref.getDuration();
+  var needDur = ref.getTimeOffset() + lastEndBlicks - ref.getOnset();
+  if (needDur > curDur) {
+    ref.setTimeRange(ref.getOnset(), needDur);
+  }
 }
 
 /**
@@ -269,6 +297,41 @@ function replaceSelectedWithTuplets(selectedNotes, count, multiplier) {
   }
 }
 
+/**
+ * 把连音网格写入目标音符组（所有时值均为组内坐标 blicks）。
+ * 写入成功返回组内最右端（最后一个音符的结束位置），供组块延长判断使用。
+ */
+function writeTupletsToGroup(group, startBlicks, count, pitches, numGroups, noteDuration, totalBlicks) {
+  var editor = SV.getMainEditor();
+  var selection = editor.getSelection();
+  selection.clearAll();
+
+  var totalNotes = pitches.length;
+  var lastEndBlicks = startBlicks;
+  for (var g = 0; g < numGroups; g++) {
+    var groupStart = Math.round(startBlicks + g * totalBlicks);
+    for (var s = 0; s < count; s++) {
+      var idx = g * count + s;
+      if (idx >= totalNotes) break; // 末组不足连音数的位置留空（休止）
+
+      var onset = Math.round(groupStart + s * noteDuration);
+      var dur = (s === count - 1)
+        ? Math.round(groupStart + totalBlicks - onset)
+        : Math.round(noteDuration);
+
+      var note = SV.create("Note");
+      note.setTimeRange(onset, dur);
+      note.setPitch(pitches[idx]);
+      note.setLyrics("la");
+
+      group.addNote(note);
+      selection.selectNote(note);
+      if (onset + dur > lastEndBlicks) lastEndBlicks = onset + dur;
+    }
+  }
+  return lastEndBlicks;
+}
+
 function createTuplets(count, multiplier) {
   if (multiplier === undefined) {
     multiplier = 1.0;
@@ -284,30 +347,16 @@ function createTuplets(count, multiplier) {
     // 无选中音符时退回原有行为：在播放头位置生成同音连音
   }
 
-  SV.getProject().newUndoRecord();
-
-  var targetRef = getActiveGroupReferenceAtPlayhead();
-  if (!targetRef) return;
-
-  var group = targetRef.getTarget();
-  if (!group) return;
-
+  var project = SV.getProject();
   var editor = SV.getMainEditor();
-  editor.setCurrentGroup(targetRef);
-
-  var selection = editor.getSelection();
+  var timeAxis = project.getTimeAxis();
   var playheadSec = SV.getPlayback().getPlayhead();
-  var timeAxis = SV.getProject().getTimeAxis();
-
   var playheadBlicks = timeAxis.getBlickFromSeconds(playheadSec);
-  var startBlicks = playheadBlicks - targetRef.getTimeOffset();
 
   var baseQuarters = getBaseQuarterValue();
   var totalQuarters = baseQuarters * multiplier;
   var totalBlicks = totalQuarters * SV.QUARTER;
   var noteDuration = Math.floor(totalBlicks / count);
-
-  selection.clearAll();
 
   var scaleKey = getCurrentScaleKey();
   var direction = getDirection();
@@ -315,27 +364,79 @@ function createTuplets(count, multiplier) {
   var totalNotes = pitches.length;
   var numGroups = Math.ceil(totalNotes / count);
 
-  // 按组依次插入连音；不足连音数的末组位置留空（休止）
-  for (var g = 0; g < numGroups; g++) {
-    var groupStart = Math.round(startBlicks + g * totalBlicks);
-    for (var s = 0; s < count; s++) {
-      var idx = g * count + s;
-      if (idx >= totalNotes) break;
-
-      var onset = Math.round(groupStart + s * noteDuration);
-      var dur = (s === count - 1)
-        ? Math.round(groupStart + totalBlicks - onset)
-        : Math.round(noteDuration);
-
-      var note = SV.create("Note");
-      note.setTimeRange(onset, dur);
-      note.setPitch(pitches[idx]);
-      note.setLyrics("la");
-
-      group.addNote(note);
-      selection.selectNote(note);
+  // ---- 情况一：轨道上没有可用音符组（main group 已排除）----
+  // 先尝试自动在播放头处创建音符组并生成；自动创建失败才提示手动创建。
+  var targetRef = resolveTargetGroupRef(playheadBlicks);
+  if (!targetRef) {
+    project.newUndoRecord();
+    targetRef = createGroupAtPlayhead(playheadBlicks);
+    if (!targetRef) {
+      showMessage("当前轨道没有可用的音符组，且自动创建失败。请先在轨道上创建并进入一个音符组（或把播放头移到已有音符组上）后重试。");
+      return;
     }
+    editor.setCurrentGroup(targetRef);
+    var newGroupObj = targetRef.getTarget();
+    // 新组内容从组内 0 开始（块起点=播放头）。写完音符后显式设置
+    // 组块长度，否则新音符会超出默认边界而不可见。
+    var newLastEndBlicks = writeTupletsToGroup(newGroupObj, 0, count, pitches, numGroups, noteDuration, totalBlicks);
+    targetRef.setTimeRange(playheadBlicks, newLastEndBlicks);
+    return;
   }
+
+  // ---- 情况二：有可用音符组 ----
+  var group = targetRef.getTarget();
+  if (!group) return;
+  editor.setCurrentGroup(targetRef);
+
+  var startBlicks = playheadBlicks - targetRef.getTimeOffset();
+  // 生成区域右端（组内坐标）：
+  var regionEndBlicks = startBlicks + numGroups * totalBlicks;
+
+  // 空组（还没有任何音符）：无内容可比对边界，直接把组块起点对齐播放头，
+  // 长度设为整个生成区域，随后正常写入。
+  if (group.getNumNotes() === 0) {
+    project.newUndoRecord();
+    targetRef.setTimeRange(playheadBlicks, regionEndBlicks - startBlicks);
+    writeTupletsToGroup(group, startBlicks, count, pitches, numGroups, noteDuration, totalBlicks);
+    return;
+  }
+
+  // 组块当前右端（组内坐标）。音符落在该边界之外时不可见、不渲染。
+  var groupContentEnd = (targetRef.getOnset() - targetRef.getTimeOffset())
+                      + targetRef.getDuration();
+
+  // 需要延长组块才能容纳新音符
+  var needExtend = (regionEndBlicks > groupContentEnd + 2);
+
+  if (needExtend) {
+    var askTitle = "连音生成器";
+    var askMsg = "播放头位于音符组范围之外，新生成的音符会超出音符组边界而不可见、不渲染。\n\n"
+      + "【是】自动调整音符组边界，让新音符全部显示\n"
+      + "【否】保持音符组不变，照常生成（超出部分需你手动拉长音符组后才会显示）\n"
+      + "【取消】不生成";
+    if (SV.showYesNoCancelBoxAsync) {
+      SV.showYesNoCancelBoxAsync(askTitle, askMsg, function(answer) {
+        if (answer === "cancel") return; // 什么都不做，不产生撤销记录
+        project.newUndoRecord();
+        if (answer === "yes") {
+          extendGroupToCover(targetRef, regionEndBlicks);
+        }
+        writeTupletsToGroup(group, startBlicks, count, pitches, numGroups, noteDuration, totalBlicks);
+      });
+    } else {
+      // 面板环境没有异步选择框的极端兜底：自动延长后直接生成
+      project.newUndoRecord();
+      extendGroupToCover(targetRef, regionEndBlicks);
+      writeTupletsToGroup(group, startBlicks, count, pitches, numGroups, noteDuration, totalBlicks);
+    }
+    return;
+  }
+
+  // 正常路径：生成区域完全在组块范围内，直接生成
+  project.newUndoRecord();
+  var lastEndBlicks = writeTupletsToGroup(group, startBlicks, count, pitches, numGroups, noteDuration, totalBlicks);
+  // 保险：万一计算误差导致略超边界，自动微调组块右缘
+  extendGroupToCover(targetRef, lastEndBlicks);
 }
 
 tuplet2Button.setValueChangeCallback(function() { createTuplets(2, 1.5); });
